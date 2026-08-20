@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 
 	"github.com/steveyegge/beads/internal/beads"
@@ -158,35 +159,18 @@ func CheckDependencyCyclesWithStore(ss *SharedStore) DoctorCheck {
 func checkDependencyCyclesWithStore(store *dolt.DoltStore) DoctorCheck {
 	db := store.UnderlyingDB()
 
-	// Query for cycles using simplified SQL (CONCAT for Dolt/MySQL compatibility)
-	query := `
-		WITH RECURSIVE paths AS (
-			SELECT
-				issue_id,
-				COALESCE(depends_on_issue_id, depends_on_wisp_id, depends_on_external) AS depends_on_id,
-				issue_id as start_id,
-				CONCAT(issue_id, '→', COALESCE(depends_on_issue_id, depends_on_wisp_id, depends_on_external)) as path,
-				0 as depth
-			FROM dependencies
-
-			UNION ALL
-
-			SELECT
-				d.issue_id,
-				COALESCE(d.depends_on_issue_id, d.depends_on_wisp_id, d.depends_on_external) AS depends_on_id,
-				p.start_id,
-				CONCAT(p.path, '→', COALESCE(d.depends_on_issue_id, d.depends_on_wisp_id, d.depends_on_external)),
-				p.depth + 1
-			FROM dependencies d
-			JOIN paths p ON d.issue_id = p.depends_on_id
-			WHERE p.depth < 100
-			  AND p.path NOT LIKE CONCAT('%', COALESCE(d.depends_on_issue_id, d.depends_on_wisp_id, d.depends_on_external), '→%')
-		)
-		SELECT DISTINCT start_id
-		FROM paths
-		WHERE depends_on_id = start_id`
-
-	rows, err := db.Query(query)
+	// Pull the edge list flat and detect cycles in Go. The previous
+	// implementation enumerated every simple path with a recursive CTE
+	// (string-concatenated visited tracking, depth 100) — exponential in
+	// path count, and on large rigs (~15k edges) it ran past the mysql
+	// client read timeout, burning ~20s per doctor run without ever
+	// producing a verdict. The edge SELECT is one indexed scan and
+	// Tarjan's SCC is O(V+E), so this is both exact (no depth bound) and
+	// sub-second at any realistic graph size.
+	rows, err := db.Query(`
+		SELECT issue_id,
+		       COALESCE(depends_on_issue_id, depends_on_wisp_id, depends_on_external) AS depends_on_id
+		FROM dependencies`)
 	if err != nil {
 		return DoctorCheck{
 			Name:    "Dependency Cycles",
@@ -197,17 +181,17 @@ func checkDependencyCyclesWithStore(store *dolt.DoltStore) DoctorCheck {
 	}
 	defer rows.Close()
 
-	cycleCount := 0
-	var firstCycle string
+	edges := make(map[string][]string)
 	for rows.Next() {
-		var startID string
-		if err := rows.Scan(&startID); err != nil {
+		var issueID string
+		var dependsOnID sql.NullString
+		if err := rows.Scan(&issueID, &dependsOnID); err != nil {
 			continue
 		}
-		cycleCount++
-		if cycleCount == 1 {
-			firstCycle = startID
+		if !dependsOnID.Valid || dependsOnID.String == "" {
+			continue
 		}
+		edges[issueID] = append(edges[issueID], dependsOnID.String)
 	}
 	if err := rows.Err(); err != nil {
 		return DoctorCheck{
@@ -216,6 +200,16 @@ func checkDependencyCyclesWithStore(store *dolt.DoltStore) DoctorCheck {
 			Message: "Row iteration error",
 			Detail:  err.Error(),
 		}
+	}
+
+	// A node is "on a cycle" — the same population the old query's
+	// start_id-reaches-itself predicate selected — iff its strongly
+	// connected component has more than one member, or it has a self-loop.
+	cycleNodes := nodesOnDependencyCycles(edges)
+	cycleCount := len(cycleNodes)
+	var firstCycle string
+	if cycleCount > 0 {
+		firstCycle = cycleNodes[0]
 	}
 
 	if cycleCount == 0 {
@@ -233,6 +227,106 @@ func checkDependencyCyclesWithStore(store *dolt.DoltStore) DoctorCheck {
 		Detail:  fmt.Sprintf("First cycle involves: %s", firstCycle),
 		Fix:     "Run 'bd dep cycles' to see full cycle paths, then 'bd dep remove' to break cycles",
 	}
+}
+
+// nodesOnDependencyCycles returns, sorted, every node that lies on a
+// dependency cycle: members of strongly connected components of size > 1,
+// plus self-loops. Iterative Tarjan so a deep dependency chain cannot
+// overflow the goroutine stack.
+func nodesOnDependencyCycles(edges map[string][]string) []string {
+	index := make(map[string]int)
+	lowlink := make(map[string]int)
+	onStack := make(map[string]bool)
+	var stack []string
+	next := 0
+	var cycleNodes []string
+
+	selfLoop := make(map[string]bool)
+	for from, tos := range edges {
+		for _, to := range tos {
+			if to == from {
+				selfLoop[from] = true
+			}
+		}
+	}
+
+	type frame struct {
+		node string
+		edge int // next outgoing edge index to visit
+	}
+
+	strongConnect := func(root string) {
+		frames := []frame{{node: root}}
+		index[root] = next
+		lowlink[root] = next
+		next++
+		stack = append(stack, root)
+		onStack[root] = true
+
+		for len(frames) > 0 {
+			f := &frames[len(frames)-1]
+			outs := edges[f.node]
+			if f.edge < len(outs) {
+				child := outs[f.edge]
+				f.edge++
+				if _, seen := index[child]; !seen {
+					index[child] = next
+					lowlink[child] = next
+					next++
+					stack = append(stack, child)
+					onStack[child] = true
+					frames = append(frames, frame{node: child})
+				} else if onStack[child] {
+					if index[child] < lowlink[f.node] {
+						lowlink[f.node] = index[child]
+					}
+				}
+				continue
+			}
+			// All children visited: pop the frame, close the SCC if f.node
+			// is its root, and propagate lowlink to the parent frame.
+			done := f.node
+			frames = frames[:len(frames)-1]
+			if lowlink[done] == index[done] {
+				var scc []string
+				for {
+					n := stack[len(stack)-1]
+					stack = stack[:len(stack)-1]
+					onStack[n] = false
+					scc = append(scc, n)
+					if n == done {
+						break
+					}
+				}
+				if len(scc) > 1 {
+					cycleNodes = append(cycleNodes, scc...)
+				} else if selfLoop[scc[0]] {
+					cycleNodes = append(cycleNodes, scc[0])
+				}
+			}
+			if len(frames) > 0 {
+				parent := frames[len(frames)-1].node
+				if lowlink[done] < lowlink[parent] {
+					lowlink[parent] = lowlink[done]
+				}
+			}
+		}
+	}
+
+	// Deterministic traversal order so the reported "first cycle" is stable.
+	roots := make([]string, 0, len(edges))
+	for from := range edges {
+		roots = append(roots, from)
+	}
+	sort.Strings(roots)
+	for _, from := range roots {
+		if _, seen := index[from]; !seen {
+			strongConnect(from)
+		}
+	}
+
+	sort.Strings(cycleNodes)
+	return cycleNodes
 }
 
 // CheckDeletionsManifest checks the status of the legacy deletions.jsonl file
