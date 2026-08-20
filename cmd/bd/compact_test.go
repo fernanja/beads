@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -330,6 +331,78 @@ func TestCompactProgressBar(t *testing.T) {
 
 func ptrTime(t time.Time) *time.Time {
 	return &t
+}
+
+// TestCompactApplySnapshotsBeforeOverwrite verifies runCompactApply archives
+// an issue's pre-compaction content via store.SnapshotIssue before it
+// overwrites description/design/notes/acceptance_criteria, so bd restore has
+// something to restore. Regression test for the bug where --apply silently
+// skipped the snapshot step.
+func TestCompactApplySnapshotsBeforeOverwrite(t *testing.T) {
+	tmpDir := t.TempDir()
+	testDB := filepath.Join(tmpDir, ".beads", "beads.db")
+	s := newTestStore(t, testDB)
+	ctx := context.Background()
+
+	longDescription := "This is the original pre-compaction description that must be archived. " + string(make([]byte, 200))
+	issue := &types.Issue{
+		ID:          "test-apply-snapshot-1",
+		Title:       "Test apply snapshot",
+		Description: longDescription,
+		Design:      "original design notes",
+		Notes:       "original notes",
+		Status:      types.StatusClosed,
+		Priority:    2,
+		IssueType:   types.TypeTask,
+		CreatedAt:   time.Now().Add(-60 * 24 * time.Hour),
+		ClosedAt:    ptrTime(time.Now().Add(-35 * 24 * time.Hour)),
+	}
+	if err := s.CreateIssue(ctx, issue, "test"); err != nil {
+		t.Fatal(err)
+	}
+
+	if snap, err := s.GetCompactionSnapshot(ctx, issue.ID); err != nil {
+		t.Fatalf("GetCompactionSnapshot before compaction failed: %v", err)
+	} else if snap != nil {
+		t.Fatalf("expected no snapshot before compaction, got %+v", snap)
+	}
+
+	summaryFile := filepath.Join(tmpDir, "summary.txt")
+	if err := os.WriteFile(summaryFile, []byte("short summary"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Save and restore the package-level flag vars runCompactApply reads.
+	origID, origSummary, origTier, origForce, origActor := compactID, compactSummary, compactTier, compactForce, compactActor
+	t.Cleanup(func() {
+		compactID, compactSummary, compactTier, compactForce, compactActor = origID, origSummary, origTier, origForce, origActor
+	})
+	compactID = issue.ID
+	compactSummary = summaryFile
+	compactTier = 1
+	compactForce = true // bypass eligibility/size checks; the snapshot must still happen
+	compactActor = "test"
+
+	runCompactApply(ctx, s)
+
+	snap, err := s.GetCompactionSnapshot(ctx, issue.ID)
+	if err != nil {
+		t.Fatalf("GetCompactionSnapshot after compaction failed: %v", err)
+	}
+	if snap == nil {
+		t.Fatal("expected a compaction snapshot to have been archived, got none")
+	}
+	if snap.Description != longDescription {
+		t.Errorf("snapshot description mismatch: got %q, want %q", snap.Description, longDescription)
+	}
+
+	updated, err := s.GetIssue(ctx, issue.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.Description != "short summary" {
+		t.Errorf("expected description to be overwritten with summary, got %q", updated.Description)
+	}
 }
 
 func TestCompactInitCommand(t *testing.T) {
