@@ -197,11 +197,23 @@ func RestoreFromSnapshotInTx(ctx context.Context, tx *sql.Tx, issueID string) (*
 // GetTier1CandidatesInTx returns issues eligible for tier 1 compaction.
 func GetTier1CandidatesInTx(ctx context.Context, tx *sql.Tx) ([]*types.CompactionCandidate, error) {
 	days := getCompactDaysInTx(ctx, tx, 1)
+	// The dependent count rides a pre-aggregated LEFT JOIN rather than a
+	// correlated subquery: Dolt does not decorrelate the per-row COUNT even
+	// with idx_dep_type_issue present, so on a large rig (~16k closed
+	// issues x ~15k dependency rows) the correlated form ran ~15s and died
+	// at the client read timeout. The join form is one indexed aggregate
+	// pass (measured 0.12s on the same data).
 	rows, err := tx.QueryContext(ctx, `
 		SELECT i.id, i.closed_at,
 			CHAR_LENGTH(i.description) + CHAR_LENGTH(i.design) + CHAR_LENGTH(i.notes) + CHAR_LENGTH(i.acceptance_criteria) AS original_size,
-			COALESCE((SELECT COUNT(*) FROM dependencies d WHERE d.depends_on_issue_id = i.id AND d.type = 'blocks'), 0) AS dependent_count
+			COALESCE(dep_counts.dependent_count, 0) AS dependent_count
 		FROM issues i
+		LEFT JOIN (
+			SELECT depends_on_issue_id, COUNT(*) AS dependent_count
+			FROM dependencies
+			WHERE type = 'blocks'
+			GROUP BY depends_on_issue_id
+		) dep_counts ON dep_counts.depends_on_issue_id = i.id
 		WHERE i.status = ?
 			AND i.closed_at IS NOT NULL
 			AND i.closed_at <= ?
@@ -218,11 +230,19 @@ func GetTier1CandidatesInTx(ctx context.Context, tx *sql.Tx) ([]*types.Compactio
 // GetTier2CandidatesInTx returns issues eligible for tier 2 compaction.
 func GetTier2CandidatesInTx(ctx context.Context, tx *sql.Tx) ([]*types.CompactionCandidate, error) {
 	days := getCompactDaysInTx(ctx, tx, 2)
+	// Same pre-aggregated join as GetTier1CandidatesInTx — see the comment
+	// there for why the correlated form is pathological on Dolt.
 	rows, err := tx.QueryContext(ctx, `
 		SELECT i.id, i.closed_at,
 			CHAR_LENGTH(i.description) + CHAR_LENGTH(i.design) + CHAR_LENGTH(i.notes) + CHAR_LENGTH(i.acceptance_criteria) AS original_size,
-			COALESCE((SELECT COUNT(*) FROM dependencies d WHERE d.depends_on_issue_id = i.id AND d.type = 'blocks'), 0) AS dependent_count
+			COALESCE(dep_counts.dependent_count, 0) AS dependent_count
 		FROM issues i
+		LEFT JOIN (
+			SELECT depends_on_issue_id, COUNT(*) AS dependent_count
+			FROM dependencies
+			WHERE type = 'blocks'
+			GROUP BY depends_on_issue_id
+		) dep_counts ON dep_counts.depends_on_issue_id = i.id
 		WHERE i.status = ?
 			AND i.closed_at IS NOT NULL
 			AND i.closed_at <= ?
