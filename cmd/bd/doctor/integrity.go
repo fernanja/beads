@@ -14,6 +14,7 @@ import (
 	"github.com/steveyegge/beads/internal/beads"
 	"github.com/steveyegge/beads/internal/git"
 	"github.com/steveyegge/beads/internal/storage/dolt"
+	"github.com/steveyegge/beads/internal/types"
 )
 
 // CheckIDFormat checks whether issues use hash-based or sequential IDs.
@@ -167,9 +168,17 @@ func checkDependencyCyclesWithStore(store *dolt.DoltStore) DoctorCheck {
 	// producing a verdict. The edge SELECT is one indexed scan and
 	// Tarjan's SCC is O(V+E), so this is both exact (no depth bound) and
 	// sub-second at any realistic graph size.
+	//
+	// Only readiness-affecting edge types participate: a cycle is only a
+	// defect when it can deadlock the ready-work computation. Informational
+	// types (tracks, related, discovered-from) are legitimately cyclic —
+	// e.g. A blocks B while B tracks A — and including them both drowns the
+	// signal and densifies the graph (the old CTE's blow-up was largely
+	// tracks-edge fan-out).
 	rows, err := db.Query(`
 		SELECT issue_id,
-		       COALESCE(depends_on_issue_id, depends_on_wisp_id, depends_on_external) AS depends_on_id
+		       COALESCE(depends_on_issue_id, depends_on_wisp_id, depends_on_external) AS depends_on_id,
+		       type
 		FROM dependencies`)
 	if err != nil {
 		return DoctorCheck{
@@ -183,12 +192,15 @@ func checkDependencyCyclesWithStore(store *dolt.DoltStore) DoctorCheck {
 
 	edges := make(map[string][]string)
 	for rows.Next() {
-		var issueID string
+		var issueID, depType string
 		var dependsOnID sql.NullString
-		if err := rows.Scan(&issueID, &dependsOnID); err != nil {
+		if err := rows.Scan(&issueID, &dependsOnID, &depType); err != nil {
 			continue
 		}
 		if !dependsOnID.Valid || dependsOnID.String == "" {
+			continue
+		}
+		if !types.DependencyType(depType).AffectsReadyWork() {
 			continue
 		}
 		edges[issueID] = append(edges[issueID], dependsOnID.String)
