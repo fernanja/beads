@@ -34,6 +34,41 @@ type RemoteStore = storage.RemoteStore
 // SyncStore provides high-level sync operations with peers.
 type SyncStore = storage.SyncStore
 
+// BlockedQuerier is the transitive-blocked surface of a Storage: the
+// denormalized is_blocked flag, single or batched. It is a NARROW,
+// hand-declared root interface (not an alias of DependencyQueryStore),
+// exposing only the reads consumers use. IsBlockedBatch returns the is_blocked
+// column for a whole page in one round-trip — the same transitive value
+// IsBlocked returns per id, with no N-call fan-out. Reach it via AsBlockedQuerier.
+//
+// Backported from gastownhall PR #4926 (34b9a132f) onto the v1.2.2 line.
+type BlockedQuerier interface {
+	// IsBlocked reports whether issueID is blocked (its denormalized transitive
+	// is_blocked flag) and the open direct blockers for display.
+	IsBlocked(ctx context.Context, issueID string) (bool, []string, error)
+	// IsBlockedBatch returns the denormalized transitive is_blocked flag for each
+	// of ids in one batched read. ids present in neither the issues nor wisps
+	// table are absent from the map; callers treat absent as not-blocked.
+	IsBlockedBatch(ctx context.Context, ids []string) (map[string]bool, error)
+}
+
+// AsBlockedQuerier returns the BlockedQuerier view of s, or (nil, false) when the
+// backing store does not expose the transitive-blocked reads. Assert once and
+// fail loud. A single direct assertion is sufficient: the methods live on the
+// engine interface storage.DoltStorage (drift guard below), so any decorator
+// embedding storage.DoltStorage promotes them.
+func AsBlockedQuerier(s Storage) (BlockedQuerier, bool) {
+	q, ok := s.(BlockedQuerier)
+	return q, ok
+}
+
+// Compile-time drift guard: the full engine interface storage.DoltStorage must
+// satisfy the narrow public surface, so a signature change to the blocked reads
+// on the engine breaks the build here instead of silently making
+// AsBlockedQuerier return false at runtime. Concrete-store conformance is
+// asserted in the tests (both Dolt stores).
+var _ BlockedQuerier = (storage.DoltStorage)(nil)
+
 // VersionControlReader provides read-only version control operations.
 // Write operations (Branch, Checkout, Merge, DeleteBranch) are not yet
 // part of the public API. If you need them, please open an issue.
