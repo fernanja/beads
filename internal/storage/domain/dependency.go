@@ -453,6 +453,13 @@ func (u *dependencyUseCaseImpl) addBulk(ctx context.Context, deps []*types.Depen
 		if dep.IssueID == "" || dep.DependsOnID == "" {
 			return BulkAddDepsResult{}, fmt.Errorf("add deps[%d]: IssueID and DependsOnID must be non-empty", i)
 		}
+		// The proxied-server CLI lane passes the raw depends-on argument
+		// straight through with no resolution, so this is its only guard
+		// against malformed targets (e.g. "blocked-by:<id>") landing in
+		// depends_on_external as permanent orphaned rows.
+		if err := types.ValidateDepTarget(dep.DependsOnID); err != nil {
+			return BulkAddDepsResult{}, fmt.Errorf("add deps[%d]: %w", i, err)
+		}
 		if !opts.SkipPerEdgeCycleCheck && isBlockingDep(dep.Type) {
 			cycle, err := u.depRepo.HasCycle(ctx, dep.IssueID, dep.DependsOnID)
 			if err != nil {
