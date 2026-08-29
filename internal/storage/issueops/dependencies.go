@@ -52,6 +52,32 @@ func depTargetIn(alias, placeholders string) string {
 	return depTargetExpr(alias) + " IN (" + placeholders + ")"
 }
 
+// ValidateDepTarget rejects dependency targets that are neither a plausible
+// bead ID nor a well-formed external reference. Before this guard, any
+// target whose prefix differed from the source's — including malformed
+// strings like "blocked-by:ff-l0e6" — was silently classified
+// DepTargetExternal and written to depends_on_external, leaving permanent
+// orphaned-dependency rows that only `bd doctor --check validate` could see.
+// Bead IDs never contain ':'; only the external:<project>:<capability>
+// scheme does.
+func ValidateDepTarget(dependsOnID string) error {
+	if strings.HasPrefix(dependsOnID, "external:") {
+		parts := strings.Split(dependsOnID, ":")
+		if len(parts) != 3 || parts[1] == "" || parts[2] == "" {
+			return fmt.Errorf("invalid external reference %q: expected external:<project>:<capability>", dependsOnID)
+		}
+		return nil
+	}
+	if strings.ContainsAny(dependsOnID, ": \t\n") {
+		return fmt.Errorf("invalid dependency target %q: bead IDs cannot contain ':' or whitespace (dependency types are set via the type argument or --blocked-by, not encoded as 'type:id'; external refs use external:<project>:<capability>)", dependsOnID)
+	}
+	hyphen := strings.Index(dependsOnID, "-")
+	if hyphen <= 0 || hyphen == len(dependsOnID)-1 {
+		return fmt.Errorf("invalid dependency target %q: not a plausible bead ID (expected <prefix>-<id>)", dependsOnID)
+	}
+	return nil
+}
+
 func ClassifyDepTarget(ctx context.Context, tx *sql.Tx, dep *types.Dependency, isCrossPrefix bool) DepTargetKind {
 	if isCrossPrefix || strings.HasPrefix(dep.DependsOnID, "external:") {
 		return DepTargetExternal
@@ -102,6 +128,10 @@ type AddDependencyOpts struct {
 // The caller is responsible for transaction lifecycle, dolt commits, and
 // any cache invalidation.
 func AddDependencyInTx(ctx context.Context, tx *sql.Tx, dep *types.Dependency, actor string, opts AddDependencyOpts) error {
+	if err := ValidateDepTarget(dep.DependsOnID); err != nil {
+		return err
+	}
+
 	// Auto-detect source routing if not provided.
 	sourceTable := opts.SourceTable
 	writeTable := opts.WriteTable

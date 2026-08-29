@@ -509,6 +509,12 @@ func (s *DoltStore) getWispsByIDs(ctx context.Context, ids []string) ([]*types.I
 
 // addWispDependency adds a dependency to the wisp_dependencies table.
 func (s *DoltStore) addWispDependency(ctx context.Context, dep *types.Dependency, actor string, isCrossPrefix bool) error {
+	// This path bypasses issueops.AddDependencyInTx, so it needs the same
+	// target guard: without it, malformed targets classify as external.
+	if err := issueops.ValidateDepTarget(dep.DependsOnID); err != nil {
+		return err
+	}
+
 	metadata := dep.Metadata
 	if metadata == "" {
 		metadata = "{}"
