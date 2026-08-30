@@ -158,29 +158,48 @@ func CheckDependencyCyclesWithStore(ss *SharedStore) DoctorCheck {
 func checkDependencyCyclesWithStore(store *dolt.DoltStore) DoctorCheck {
 	db := store.UnderlyingDB()
 
-	// Query for cycles using simplified SQL (CONCAT for Dolt/MySQL compatibility)
+	// Query for cycles using simplified SQL (CONCAT for Dolt/MySQL compatibility).
+	//
+	// Scoped to BLOCKING edges between LIVE (non-closed) issues. The previous
+	// form traversed every dependency row ever written — all types, closed
+	// workflow-step chains included — which explodes combinatorially on
+	// workflow-heavy stores (a 431-issue store produced 60k+ paths) and blew
+	// the query timeout under load, surfacing as a chronic "Unable to check
+	// for cycles" warning on dashboards. Cycles among closed issues are inert
+	// (nothing schedules against them), and non-blocking edge types don't
+	// gate readiness, so the live blocking subgraph is the correct scope —
+	// it is also the same scope AddDependency's own pre-insert cycle check
+	// guards. External/wisp targets can't participate in issue-table cycles,
+	// so only depends_on_issue_id edges traverse.
 	query := `
-		WITH RECURSIVE paths AS (
+		WITH RECURSIVE live AS (
+			SELECT d.issue_id, d.depends_on_issue_id AS depends_on_id
+			FROM dependencies d
+			JOIN issues i1 ON i1.id = d.issue_id AND i1.status <> 'closed'
+			JOIN issues i2 ON i2.id = d.depends_on_issue_id AND i2.status <> 'closed'
+			WHERE d.type = 'blocks' AND d.depends_on_issue_id IS NOT NULL
+		),
+		paths AS (
 			SELECT
 				issue_id,
-				COALESCE(depends_on_issue_id, depends_on_wisp_id, depends_on_external) AS depends_on_id,
+				depends_on_id,
 				issue_id as start_id,
-				CONCAT(issue_id, '→', COALESCE(depends_on_issue_id, depends_on_wisp_id, depends_on_external)) as path,
+				CONCAT(issue_id, '→', depends_on_id) as path,
 				0 as depth
-			FROM dependencies
+			FROM live
 
 			UNION ALL
 
 			SELECT
-				d.issue_id,
-				COALESCE(d.depends_on_issue_id, d.depends_on_wisp_id, d.depends_on_external) AS depends_on_id,
+				l.issue_id,
+				l.depends_on_id,
 				p.start_id,
-				CONCAT(p.path, '→', COALESCE(d.depends_on_issue_id, d.depends_on_wisp_id, d.depends_on_external)),
+				CONCAT(p.path, '→', l.depends_on_id),
 				p.depth + 1
-			FROM dependencies d
-			JOIN paths p ON d.issue_id = p.depends_on_id
+			FROM live l
+			JOIN paths p ON l.issue_id = p.depends_on_id
 			WHERE p.depth < 100
-			  AND p.path NOT LIKE CONCAT('%', COALESCE(d.depends_on_issue_id, d.depends_on_wisp_id, d.depends_on_external), '→%')
+			  AND p.path NOT LIKE CONCAT('%', l.depends_on_id, '→%')
 		)
 		SELECT DISTINCT start_id
 		FROM paths
